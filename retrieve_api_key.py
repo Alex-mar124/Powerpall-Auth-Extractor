@@ -114,24 +114,40 @@ async def main(address, my_pairing_code):
         await register_agent(bus)
 
     try:
-        for attempt in range(1, 4):
-            try:
-                with console.status(f"Pairing with {address}..."):
-                    async with BleakClient(address, timeout=30.0) as client:
-                        await client.write_gatt_char(pairingCodeChar, convert_pairing_code(my_pairing_code), response=False)
+        while True:
+            pairing_ok = False
+            for attempt in range(1, 4):
+                try:
+                    with console.status(f"Pairing with {address}..."):
+                        async with BleakClient(address, timeout=30.0) as client:
+                            await client.write_gatt_char(pairingCodeChar, convert_pairing_code(my_pairing_code), response=False)
+                            await client.read_gatt_char(powerpalSerialChar)  # validate code is correct
                     console.print(f"[green]✓[/green] Paired")
-                break
-            except BleakError as e:
-                console.print(f"[yellow]Pairing attempt {attempt} failed:[/yellow] {e}")
-                if attempt < 3:
-                    ok = await questionary.confirm(
-                        "Ensure Bluetooth is enabled and no other device is connected to the Powerpal. Ready to retry?",
-                        default=True,
-                    ).ask_async()
-                    if not ok:
+                    pairing_ok = True
+                    break
+                except BleakError as e:
+                    if 'NotPermitted' in str(e):
+                        console.print(f"[red]✗[/red] Incorrect pairing code.")
+                        break
+                    console.print(f"[yellow]Pairing attempt {attempt} failed:[/yellow] {e}")
+                    if attempt < 3:
+                        ok = await questionary.confirm(
+                            "Ensure Bluetooth is enabled and no other device is connected to the Powerpal. Ready to retry?",
+                            default=True,
+                        ).ask_async()
+                        if not ok:
+                            return
+                    else:
                         raise
-                else:
-                    raise
+            if pairing_ok:
+                break
+            raw = await questionary.text(
+                "Your Powerpal pairing code:",
+                validate=lambda v: True if (v.isdigit() and 0 <= int(v) <= 999999) else "Must be a 6-digit number",
+            ).ask_async()
+            if raw is None:
+                return
+            my_pairing_code = int(raw)
 
         with console.status("Waiting for device to settle..."):
             await asyncio.sleep(2)
