@@ -15,7 +15,7 @@ This script uses your computer's Bluetooth to connect to your Powerpal. It authe
 - Your Powerpal's **MAC Address** (Format: `12:34:56:78:9A:BC`)
 - Your Powerpal's **6-digit Pairing Code**
 
-> **Note:** The MAC address and pairing code can typically be found printed on the device itself, on the original packaging card, or mostly within the settings of **You can also find the MAC address within bluetooth settings on your phone or computer.**
+> **Note:** The MAC address and pairing code can typically be found printed on the device itself, on the original packaging card, or within the settings of the Powerpal app. You can also find the MAC address within Bluetooth settings on your phone or computer.
 
 ## Installation
 
@@ -52,6 +52,8 @@ Or you can provide your MAC address and Pairing code directly as command-line ar
 ```bash
 python retrieve_api_key.py 12:34:56:78:9A:BC 123456
 ```
+
+> **Linux note:** The script automatically registers a BlueZ D-Bus pairing agent so that Bluetooth pairing completes without any OS prompts. On Windows an OS pairing dialog may appear on the first run — this is expected.
 
 ### Script Execution 
 
