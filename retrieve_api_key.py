@@ -5,6 +5,7 @@ import sys
 from typing import Final
 
 import requests
+import typer
 from bleak import BleakClient, BleakError, BleakScanner
 from rich.console import Console
 from rich.panel import Panel
@@ -107,7 +108,7 @@ async def get_pairing_code() -> int | None:
     return int(raw)
 
 
-async def pair_with_device(address: str, pairing_code: int) -> bool | None:
+async def pair_with_device(device: str, pairing_code: int) -> bool | None:
     """Attempt to pair with the Powerpal.
 
     Returns:
@@ -118,10 +119,10 @@ async def pair_with_device(address: str, pairing_code: int) -> bool | None:
     """
     for attempt in range(1, MAX_RETRIES + 1):
         try:
-            with console.status(f"Pairing with {address}..."):
-                async with BleakClient(address, timeout=30.0) as client:
+            with console.status(f"Pairing with {device}..."):
+                async with BleakClient(device, timeout=30.0) as client:
                     await client.write_gatt_char(PAIRING_CODE_CHAR, convert_pairing_code(pairing_code), response=False)
-                    await client.read_gatt_char(POWERPAL_SERIAL_CHAR)  # validate code is correct
+                    await client.read_gatt_char(POWERPAL_SERIAL_CHAR)  # validate pairing code is correct
             console.print("[green]\u2713[/green] Paired")
             return True
         except BleakError as e:
@@ -160,12 +161,12 @@ def format_apikey(data: bytes) -> str:
     return f"{h[:8]}-{h[8:12]}-{h[12:16]}-{h[16:20]}-{h[20:]}"
 
 
-async def read_credentials(address: str, pairing_code: int) -> tuple[str, str]:
+async def read_credentials(device: str, pairing_code: int) -> tuple[str, str]:
     """Authenticate and read (serial, apikey) from the device, retrying up to MAX_RETRIES times."""
     for attempt in range(1, MAX_RETRIES + 1):
         try:
             with console.status("Authenticating and reading credentials..."):
-                async with BleakClient(address, timeout=30.0) as client:
+                async with BleakClient(device, timeout=30.0) as client:
                     await client.write_gatt_char(PAIRING_CODE_CHAR, convert_pairing_code(pairing_code), response=False)
                     serial_bytes = await client.read_gatt_char(POWERPAL_SERIAL_CHAR)
                     apikey_bytes = await client.read_gatt_char(POWERPAL_UUID_CHAR)
@@ -208,13 +209,13 @@ async def validate_credentials(serial: str, apikey: str) -> None:
         console.print(f'[dim]Tip:[/dim] curl -H "Authorization: {apikey}" https://readings.powerpal.net/api/v1/device/{serial}')
 
 
-async def main(address: str | None, pairing_code: int | None) -> None:
+async def main(device: str | None, pairing_code: int | None) -> None:
     # Resolve device address
-    if address is None:
-        address = await scan_for_powerpal()
-    elif (address.count(':') != 5) or (len(address) != 17):
+    if device is None:
+        device = await scan_for_powerpal()
+    elif (device.count(':') != 5) or (len(device) != 17):
         console.print("[red]Incorrect MAC address format.[/red] Should look like 12:34:56:78:9A:BC")
-        address = await scan_for_powerpal()
+        device = await scan_for_powerpal()
 
     # Resolve pairing code
     if pairing_code is None:
@@ -231,14 +232,14 @@ async def main(address: str | None, pairing_code: int | None) -> None:
         await register_agent(bus)
 
     try:
-        # Pairing loop — re-prompts for code on wrong-code errors
+        # Pairing loop — re-prompts for pairing code on wrong-code errors
         while True:
-            result = await pair_with_device(address, pairing_code)
+            result = await pair_with_device(device, pairing_code)
             if result is True:
                 break
             if result is None:
                 return  # user aborted retry
-            # result is False: wrong code — ask again
+            # result is False: wrong pairing code — ask again
             pairing_code = await get_pairing_code()
             if pairing_code is None:
                 return
@@ -246,7 +247,7 @@ async def main(address: str | None, pairing_code: int | None) -> None:
         with console.status("Waiting for device to settle..."):
             await asyncio.sleep(2)
 
-        serial, apikey = await read_credentials(address, pairing_code)
+        serial, apikey = await read_credentials(device, pairing_code)
         display_credentials(serial, apikey)
         await validate_credentials(serial, apikey)
     finally:
@@ -255,8 +256,25 @@ async def main(address: str | None, pairing_code: int | None) -> None:
             bus.disconnect()
 
 
+app = typer.Typer(rich_markup_mode='rich')
+
+
+@app.command()
+def cli(
+    code: int | None = typer.Option(
+        default=None,
+        metavar="CODE",
+        help="6-digit pairing code from the card included with your Powerpal or the Powerpal app. If omitted, you will be prompted.",
+    ),
+    device: str | None = typer.Option(
+        default=None,
+        help="Bluetooth MAC address of the Powerpal (e.g. [bold]12:34:56:78:9A:BC[/bold]). "
+             "If omitted, the device will be located via scan.",
+    ),
+) -> None:
+    """Extract the API key and serial number from a Powerpal energy monitor via Bluetooth."""
+    asyncio.run(main(device, code))
+
+
 if __name__ == "__main__":
-    asyncio.run(main(
-        sys.argv[1] if len(sys.argv) >= 2 else None,
-        int(sys.argv[2]) if len(sys.argv) == 3 else None,
-    ))
+    app()

@@ -2,4 +2,5 @@ bleak
 requests
 rich
 questionary
+typer
 dbus-fast; sys_platform == "linux"
