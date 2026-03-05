@@ -2,7 +2,7 @@ import sys
 import asyncio
 import requests
 
-from bleak import BleakClient, BleakError
+from bleak import BleakClient, BleakError, BleakScanner
 
 pairingCodeChar = '59DA0011-12F4-25A6-7D4F-55961DCE4205'
 powerpalUUIDChar ='59DA0009-12F4-25A6-7D4F-55961DCE4205'
@@ -65,12 +65,31 @@ if sys.platform == 'linux':
 def convert_pairing_code(original_pairing_code):
     return int(original_pairing_code).to_bytes(4, byteorder='little')
 
+async def scan_for_powerpal() -> str:
+    """Scan repeatedly until a Powerpal is found, then return its address."""
+    while True:
+        print("Scanning for Powerpal devices (5 s)...")
+        powerpals = [d for d in await BleakScanner.discover(timeout=5.0)
+                     if d.name and d.name.startswith('Powerpal')]
+        if not powerpals:
+            print("No Powerpal devices found, retrying...")
+        elif len(powerpals) == 1:
+            print(f"Found: {powerpals[0].name} ({powerpals[0].address})")
+            return powerpals[0].address
+        else:
+            for i, d in enumerate(powerpals):
+                print(f"  {i + 1}: {d.name} ({d.address})")
+            choice = input(f"Select device (1-{len(powerpals)}): ")
+            if choice.isdigit() and 1 <= int(choice) <= len(powerpals):
+                return powerpals[int(choice) - 1].address
+
 async def main(address, my_pairing_code):
-    while address is None:
-        address = input("Your Powerpal MAC address: ")
+    if address is None:
+        address = await scan_for_powerpal()
+    else:
         if (address.count(':') != 5) or (len(address) != 17):
-            address = None
             print("Incorrect MAC address formatting, should look like -> 12:34:56:78:9A:BC")
+            address = await scan_for_powerpal()
     while my_pairing_code is None:
         my_pairing_code = int(input("Your Powerpal pairing code: "))
         if not (0 <= my_pairing_code <= 999999):
