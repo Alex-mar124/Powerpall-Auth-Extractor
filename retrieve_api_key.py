@@ -3,6 +3,12 @@ import asyncio
 import requests
 
 from bleak import BleakClient, BleakError, BleakScanner
+from rich.console import Console
+from rich.panel import Panel
+from rich.table import Table
+import questionary
+
+console = Console()
 
 pairingCodeChar = '59DA0011-12F4-25A6-7D4F-55961DCE4205'
 powerpalUUIDChar ='59DA0009-12F4-25A6-7D4F-55961DCE4205'
@@ -68,34 +74,36 @@ def convert_pairing_code(original_pairing_code):
 async def scan_for_powerpal() -> str:
     """Scan repeatedly until a Powerpal is found, then return its address."""
     while True:
-        print("Scanning for Powerpal devices (5 s)...")
-        powerpals = [d for d in await BleakScanner.discover(timeout=5.0)
-                     if d.name and d.name.startswith('Powerpal')]
-        if not powerpals:
-            print("No Powerpal devices found, retrying...")
-        elif len(powerpals) == 1:
-            print(f"Found: {powerpals[0].name} ({powerpals[0].address})")
+        with console.status("Scanning for Powerpal devices..."):
+            powerpals = [d for d in await BleakScanner.discover(timeout=5.0)
+                         if d.name and d.name.startswith('Powerpal')]
+        if len(powerpals) == 1:
+            console.print(f"[green]Found:[/green] {powerpals[0].name} ({powerpals[0].address})")
             return powerpals[0].address
-        else:
-            for i, d in enumerate(powerpals):
-                print(f"  {i + 1}: {d.name} ({d.address})")
-            choice = input(f"Select device (1-{len(powerpals)}): ")
-            if choice.isdigit() and 1 <= int(choice) <= len(powerpals):
-                return powerpals[int(choice) - 1].address
+        if len(powerpals) > 1:
+            choice = await questionary.select(
+                "Multiple Powerpal devices found. Select one:",
+                choices=[f"{d.name} ({d.address})" for d in powerpals],
+            ).ask_async()
+            if choice:
+                return next(d.address for d in powerpals if f"{d.name} ({d.address})" == choice)
 
 async def main(address, my_pairing_code):
     if address is None:
         address = await scan_for_powerpal()
     else:
         if (address.count(':') != 5) or (len(address) != 17):
-            print("Incorrect MAC address formatting, should look like -> 12:34:56:78:9A:BC")
+            console.print("[red]Incorrect MAC address format.[/red] Should look like 12:34:56:78:9A:BC")
             address = await scan_for_powerpal()
-    while my_pairing_code is None:
-        my_pairing_code = int(input("Your Powerpal pairing code: "))
-        if not (0 <= my_pairing_code <= 999999):
-            my_pairing_code = None
-            print("Pairing Code should be 6 digits...")
-    input("Please confirm that you are NOT connected to the Powerpal via Bluetooth using any devices, and that bluetooth is enabled on your computer, and hit enter to continue...")
+
+    if my_pairing_code is None:
+        raw = await questionary.text(
+            "Your Powerpal pairing code:",
+            validate=lambda v: True if (v.isdigit() and 0 <= int(v) <= 999999) else "Must be a 6-digit number",
+        ).ask_async()
+        if raw is None:
+            return
+        my_pairing_code = int(raw)
 
     # On Linux, register a BlueZ D-Bus pairing agent so that the passkey
     # exchange during BLE bonding completes automatically without user prompts.
@@ -106,74 +114,77 @@ async def main(address, my_pairing_code):
         await register_agent(bus)
 
     try:
-        # First connection: write pairing code, which triggers BLE pairing/bonding.
-        # The Powerpal requires a reconnect after bonding before reads are permitted.
         for attempt in range(1, 4):
             try:
-                async with BleakClient(address, timeout=30.0) as client:
-                    print(f"Authenticating with pairing_code: {my_pairing_code}...")
-                    await client.write_gatt_char(pairingCodeChar, convert_pairing_code(my_pairing_code), response=False)
-                    print('Auth Success\n')
+                with console.status(f"Pairing with {address}..."):
+                    async with BleakClient(address, timeout=30.0) as client:
+                        await client.write_gatt_char(pairingCodeChar, convert_pairing_code(my_pairing_code), response=False)
+                    console.print(f"[green]✓[/green] Paired")
                 break
             except BleakError as e:
-                print(f"Pairing attempt {attempt} failed: {e}")
+                console.print(f"[yellow]Pairing attempt {attempt} failed:[/yellow] {e}")
                 if attempt < 3:
-                    await asyncio.sleep(3)
+                    ok = await questionary.confirm(
+                        "Ensure Bluetooth is enabled and no other device is connected to the Powerpal. Ready to retry?",
+                        default=True,
+                    ).ask_async()
+                    if not ok:
+                        raise
                 else:
                     raise
 
-        # Give BlueZ a moment to settle after bonding before reconnecting.
-        await asyncio.sleep(2)
+        with console.status("Waiting for device to settle..."):
+            await asyncio.sleep(2)
 
-        # Second connection: bond is now established; write pairing code again to
-        # authenticate the session, then reads succeed.
         formatted_serial = None
         formatted_apikey = None
         for attempt in range(1, 4):
             try:
-                async with BleakClient(address, timeout=30.0) as client:
-                    await client.write_gatt_char(pairingCodeChar, convert_pairing_code(my_pairing_code), response=False)
-
-                    print(f"Attempting to retrieve Powerpal Serial Number...")
-                    serial = await client.read_gatt_char(powerpalSerialChar)
-                    if len(serial) != 4:
-                        raise ValueError(f"Unexpected serial length: {len(serial)} bytes (expected 4)")
-                    if not any(serial):
-                        raise ValueError("Serial is all zeros")
-                    formatted_serial = ''.join('{:02x}'.format(x) for x in reversed(serial)).lower()
-                    print(f"Retrieved Device Serial:   {formatted_serial}")
-                    print(f"Meaning your meter reading endpoint is:  https://readings.powerpal.net/api/v1/meter_reading/{formatted_serial}\n")
-
-                    print(f"Attempting to retrieve apikey (Powerpal UUID)...")
-                    apikey = await client.read_gatt_char(powerpalUUIDChar)
-                    if len(apikey) != 16:
-                        raise ValueError(f"Unexpected apikey length: {len(apikey)} bytes (expected 16)")
-                    if not any(apikey):
-                        raise ValueError("API key is all zeros")
-                    joined_apikey = ''.join('{:02x}'.format(x) for x in apikey)
-                    formatted_apikey = f"{joined_apikey[:8]}-{joined_apikey[8:12]}-{joined_apikey[12:16]}-{joined_apikey[16:20]}-{joined_apikey[20:]}".lower()
-                    print(f"Retrieved apikey: {formatted_apikey}\n")
+                with console.status("Authenticating and reading credentials..."):
+                    async with BleakClient(address, timeout=30.0) as client:
+                        await client.write_gatt_char(pairingCodeChar, convert_pairing_code(my_pairing_code), response=False)
+                        serial = await client.read_gatt_char(powerpalSerialChar)
+                        apikey = await client.read_gatt_char(powerpalUUIDChar)
+                if len(serial) != 4:
+                    raise ValueError(f"Unexpected serial length: {len(serial)} bytes (expected 4)")
+                if not any(serial):
+                    raise ValueError("Serial is all zeros")
+                formatted_serial = ''.join('{:02x}'.format(x) for x in reversed(serial)).lower()
+                if len(apikey) != 16:
+                    raise ValueError(f"Unexpected apikey length: {len(apikey)} bytes (expected 16)")
+                if not any(apikey):
+                    raise ValueError("API key is all zeros")
+                joined_apikey = ''.join('{:02x}'.format(x) for x in apikey)
+                formatted_apikey = f"{joined_apikey[:8]}-{joined_apikey[8:12]}-{joined_apikey[12:16]}-{joined_apikey[16:20]}-{joined_apikey[20:]}".lower()
                 break
             except (BleakError, ValueError) as e:
-                print(f"Read attempt {attempt} failed: {e}")
+                console.print(f"[yellow]Read attempt {attempt} failed:[/yellow] {e}")
                 if attempt < 3:
                     await asyncio.sleep(3)
                 else:
                     raise
 
-        test_endpoint = input(f"Would you like this script to validate your apikey by using it to make a request for your device information from https://readings.powerpal.net/api/v1/device/{formatted_serial}? (y/n): ")
-        if test_endpoint.lower().startswith('y'):
-            url = f"https://readings.powerpal.net/api/v1/device/{formatted_serial}"
-            headers = { 'Authorization': formatted_apikey }
-            response = requests.request("GET", url, headers=headers)
+        table = Table(show_header=False, box=None, padding=(0, 1))
+        table.add_row("[bold]Serial[/bold] [dim](Device ID)[/dim]", formatted_serial)
+        table.add_row("[bold]API key[/bold] [dim](Authorisation Key)[/dim]", formatted_apikey)
+        table.add_row("[bold]Readings endpoint[/bold]", f"https://readings.powerpal.net/api/v1/meter_reading/{formatted_serial}")
+        console.print(Panel(table, title="[bold green]Powerpal Credentials[/bold green]", expand=False))
+
+        if await questionary.confirm(
+            f"Validate credentials by calling the Powerpal API for device {formatted_serial}?",
+            default=False,
+        ).ask_async():
+            response = requests.get(
+                f"https://readings.powerpal.net/api/v1/device/{formatted_serial}",
+                headers={'Authorization': formatted_apikey},
+            )
             if (response.status_code < 300):
-                print("Success! Looks like your Device Serial and apikey were succesfully retrieved! Here is the device information returned from https://readings.powerpal.net/api/ :")
-                print(response.text)
+                console.print(f"[green]✓[/green] Credentials verified — your Device ID and Authorisation Key were successfully retrieved!")
+                console.print(Panel(response.text, title="[bold green]API Response[/bold green]"))
             else:
-                print("Failure!")
-                print(f"{response.status_code} - {response.reason} - {response.text}")
+                console.print(f"[red]Request failed:[/red] {response.status_code} {response.reason}\n{response.text}")
         else:
-            print(f'You may also confirm your apikey by using curl:\ncurl -H "Authorization: {formatted_apikey}" https://readings.powerpal.net/api/v1/device/{formatted_serial}')
+            console.print(f'[dim]Tip:[/dim] curl -H "Authorization: {formatted_apikey}" https://readings.powerpal.net/api/v1/device/{formatted_serial}')
     finally:
         if bus is not None:
             await unregister_agent(bus)
